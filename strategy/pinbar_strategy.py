@@ -1,0 +1,141 @@
+import time
+from typing import Optional
+
+from common.real_time_chart import RealTimeChart
+from indicator.ema import EMA
+from common.enumerations import (Symbol, TimeFrame, BarPriceType, Signal, MarketOrderType, PositionType,
+                                 PositionStatus)
+from model.position import Position
+from params import Params, ParamLabel
+from service.mock_market_service import MockMarketService
+from service.order_manager import OrderManager
+from common.logger_factory import LoggerFactory
+from trading_signal.pinbar import PinBarDetector
+
+logger = LoggerFactory.get_logger('PinBarStrategy')
+
+
+class PinBarStrategy:
+
+    _current_position: Optional[Position]
+    _open_signal_detector: PinBarDetector
+
+    def __init__(self, symbol: Symbol, tf: TimeFrame, order_manager: OrderManager, params: Params):
+        self._order_manager = order_manager
+        self._service = order_manager.service
+        self._symbol = symbol
+        self._params = params
+        self._risk_pct = params.get_param_else(ParamLabel.RISK_PCT, 5)
+
+        self._tf = tf
+
+        ma_period = params.get_param_else(ParamLabel.MA_PERIOD, 14)
+        chart_extension_size = ma_period
+        self._chart = RealTimeChart(self._service, symbol, tf, 80, chart_extension_size, with_ongoing_bar=True)
+
+        self._ma = EMA(self._chart, BarPriceType.CLOSE, ma_period)
+
+        self._initialize_open_signal_detectors()
+
+        self._current_position = None
+        self._update_chart_and_position()
+
+    def _initialize_open_signal_detectors(self):
+        self._open_signal_detector = PinBarDetector(self._chart, self._ma, self._params)
+
+    def _no_active_position(self):
+        return self._current_position is None or self._current_position.status is PositionStatus.CLOSE
+
+    def engage(self):
+        while True:
+            self._update_chart_and_position()
+            if self._no_active_position():
+                self.do_trade()
+            else:
+                if self._current_position.status is PositionStatus.CLOSE:
+                    logger.warn('{}: Position {} is no longer active in the market, trying to open a new one'.format(
+                        self._symbol, self._current_position.ticket))
+                    continue
+                self.manage_position()
+
+            if isinstance(self._service, MockMarketService):
+                self._service.advance_n_seconds(self._symbol, 1)
+            else:
+                time.sleep(0.5)
+
+    def do_trade(self):
+        """
+        Analyzes the charts and indicator looking for a trade opportunity.
+        If it finds one, and there isn't an open position (self._current_order.status is ACTIVE) it
+        tries to open a new position.
+        """
+        signal_type = self.detect_opening_signal()
+
+        if signal_type == Signal.NONE:
+            logger.debug('No trading trading_signal has been found for {}'.format(self._symbol.name))
+            return
+
+        market_order_type = MarketOrderType.BUY if signal_type == Signal.BUY else MarketOrderType.SELL
+
+        logger.info('Found {} trading_signal for {}!'.format(signal_type, self._symbol))
+
+        target_open_price = self._open_signal_detector.target_open_price
+        volume = self._order_manager.service.compute_volume_to_match_risk(self._symbol, risk_acc_pct=self._risk_pct,
+                                                                          order_type=market_order_type,
+                                                                          open_price=target_open_price,
+                                                                          sl=self._open_signal_detector.sl)
+
+        order_manager_response = self._order_manager.place_market_order(self._symbol,
+                                                                        market_order_type,
+                                                                        volume=volume,
+                                                                        sl=self._open_signal_detector.sl,
+                                                                        tp=self._open_signal_detector.tp)
+
+        if order_manager_response.success:
+            self._current_position = order_manager_response.position
+            logger.info(
+                'A {} position has been opened for asset {}'.format(self._current_position.type, self._symbol.name))
+        else:
+            logger.warn('There was a problem trying to place the order: {}'.format(order_manager_response.message))
+
+    def manage_position(self):
+        if self._current_position.status is PositionStatus.CLOSE:
+            logger.error('There must be an active position in order to manage a position')
+            return
+
+        logger.debug('The {} position on {} is still active. Current profit: {}'
+                     .format(self._current_position.type, self._symbol,
+                             self._order_manager.check_position_profit(self._current_position)))
+
+        if self.price_surpasses_tp():
+            self.close_position()
+            return
+
+    def price_surpasses_tp(self) -> bool:
+        current_price = self._chart.get_last_bar_price(BarPriceType.CLOSE)
+
+        if self._current_position.type == PositionType.SHORT:
+            return current_price <= self._current_position.tp
+        else:
+            return current_price >= self._current_position.tp
+
+    def close_position(self) -> bool:
+
+        order_manager_response = self._order_manager.close_position(self._current_position)
+        if order_manager_response.success:
+            logger.info('The position on {} has been successfully closed'.format(self._symbol))
+            self._current_position = order_manager_response.position
+            return True
+
+        logger.warn('There was an error trying to close a position on {} due to {}'
+                    .format(self._symbol, order_manager_response.message))
+        return False
+
+    def detect_opening_signal(self) -> Signal:
+        return self._open_signal_detector.scan()
+
+    def _update_chart_and_position(self):
+        self._chart.update()
+
+        if self._current_position is not None:
+            self._current_position = self._order_manager.refresh_position(self._current_position)
